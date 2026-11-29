@@ -12,14 +12,54 @@ import urllib.parse
 import urllib.error
 import json
 import websocket
-from typing import Dict, Any
+from typing import Dict, Any, Optional, Sequence
 
+from src.core.exceptions import TransientExecutionError
 from src.core.service_controller import service_controller
 from src.logic.logger import log
 from src.logic.yaml_config_loader import yaml_config_loader
 from src.logic.comfy_progress_interceptor import ComfyProgressInterceptor
 from src.utils import translate_workflow_paths
 from src.core.providers.image.base import BaseImageProvider, register_image_provider
+
+DEFAULT_TRANSIENT_ERROR_PATTERNS = (
+    "fault failed: 2",
+    "cuda api failed (600)",
+    "cumemsetaccess",
+    "device not ready",
+    "cuda_error_not_ready",
+    "vram allocation failed (non oom)",
+)
+
+
+def is_transient_comfyui_error(
+    error_text: str,
+    recent_logs: Optional[Sequence[str]] = None,
+    patterns: Optional[Sequence[str]] = None,
+) -> bool:
+    """判断 ComfyUI 异常或近期日志是否匹配可自恢复的瞬态 CUDA/VBAR 错误特征。"""
+    normalized_patterns = [
+        str(p).strip().lower()
+        for p in (patterns or DEFAULT_TRANSIENT_ERROR_PATTERNS)
+        if str(p).strip()
+    ]
+    if not normalized_patterns:
+        return False
+
+    err_lower = (error_text or "").lower()
+    if any(p in err_lower for p in normalized_patterns):
+        return True
+
+    # 仅在错误文本具备底层故障/连接异常特征时联合检查最近控制台日志（如 aimdo C 扩展输出）
+    if recent_logs and any(
+        hint in err_lower
+        for hint in ("fault failed", "vbar_fault", "comfy_aimdo", "cuda", "closed unexpectedly")
+    ):
+        logs_lower = "\n".join(recent_logs[-20:]).lower()
+        if any(p in logs_lower for p in normalized_patterns):
+            return True
+
+    return False
 
 
 def log_cancel_debug(msg: str):
@@ -84,7 +124,11 @@ class ComfyUIProvider(BaseImageProvider):
         host = parsed.hostname or "127.0.0.1"
         port = parsed.port or 7001
 
-        client = _ComfyUIClient(host, port)
+        client = _ComfyUIClient(
+            host,
+            port,
+            service_name=service_name,
+        )
 
         log.info(f"[ComfyUI Provider] >>> task_id={task_id} 开始提交 workflow 到 ComfyUI...")
         final_outputs = client.run_workflow(task_id, workflow, client_id, progress_callback, output_node_ids)
@@ -95,9 +139,17 @@ class ComfyUIProvider(BaseImageProvider):
 class _ComfyUIClient:
     """轻量 ComfyUI 客户端：提交 Prompt + WebSocket 进度 + 获取输出信息"""
 
-    def __init__(self, server_address, port):
+    def __init__(
+        self,
+        server_address,
+        port,
+        service_name: Optional[str] = None,
+        transient_patterns: Optional[Sequence[str]] = None,
+    ):
         self.server_address = server_address
         self.port = port
+        self.service_name = service_name
+        self.transient_patterns = transient_patterns
         self.base_url = f"http://{server_address}:{port}"
         self.ws_url = f"ws://{server_address}:{port}/ws"
 
@@ -200,6 +252,10 @@ class _ComfyUIClient:
             raise RuntimeError(f"ComfyUI 校验失败: {detailed_msg}") from e
         except Exception as e:
             log.error(f"[ComfyUI Client] >>> 提交 Prompt 发生网络异常: {e}")
+            if self.service_name and not service_controller.status(self.service_name).get("running"):
+                raise TransientExecutionError(
+                    f"ComfyUI 服务进程异常离线，无法提交工作流: {e}"
+                ) from e
             raise
 
     def _delete_from_queue(self, prompt_id: str):
@@ -253,7 +309,33 @@ class _ComfyUIClient:
                     if time.time() - last_msg_time > max_idle_seconds:
                         raise RuntimeError(f"WebSocket idle timeout after {max_idle_seconds}s")
                     continue
+                except websocket.WebSocketConnectionClosedException as e:
+                    if TaskManager.is_cancelled(task_id):
+                        raise RuntimeError("任务已被用户手动停止")
+                    recent_logs = service_controller.get_recent_logs(self.service_name, limit=20) if self.service_name else []
+                    svc_running = service_controller.status(self.service_name).get("running") if self.service_name else True
+                    if not svc_running or is_transient_comfyui_error(
+                        "ws connection closed unexpectedly",
+                        recent_logs=recent_logs,
+                        patterns=self.transient_patterns,
+                    ):
+                        raise TransientExecutionError(
+                            f"ComfyUI WebSocket 在执行期间意外断开（可能发生底层 CUDA/进程异常）: {e}"
+                        ) from e
+                    raise
                 if not msg:
+                    if TaskManager.is_cancelled(task_id):
+                        raise RuntimeError("任务已被用户手动停止")
+                    recent_logs = service_controller.get_recent_logs(self.service_name, limit=20) if self.service_name else []
+                    svc_running = service_controller.status(self.service_name).get("running") if self.service_name else True
+                    if not svc_running or is_transient_comfyui_error(
+                        "ws connection closed unexpectedly",
+                        recent_logs=recent_logs,
+                        patterns=self.transient_patterns,
+                    ):
+                        raise TransientExecutionError(
+                            "ComfyUI WebSocket 在完成前收到空帧断开（可能发生底层 CUDA/进程异常）"
+                        )
                     break
                 if isinstance(msg, bytes):
                     continue
@@ -272,8 +354,20 @@ class _ComfyUIClient:
                     log.info(f"[ComfyUI Client] >>> _track_progress 收到 executed, node={data.get('data', {}).get('node')}")
                     # 不 break — 多输出工作流会有多个 executed，需等全部完成
                 if msg_type == "execution_error":
+                    err_payload = data.get("data", {})
+                    err_text = json.dumps(err_payload, ensure_ascii=False)
+                    recent_logs = service_controller.get_recent_logs(self.service_name, limit=20) if self.service_name else []
+                    if is_transient_comfyui_error(
+                        err_text,
+                        recent_logs=recent_logs,
+                        patterns=self.transient_patterns,
+                    ):
+                        raise TransientExecutionError(
+                            f"ComfyUI transient execution error: {err_text}",
+                            error_data=data,
+                        )
                     message_callback(data)
-                    raise RuntimeError(f"ComfyUI execution error: {json.dumps(data.get('data', {}))}")
+                    raise RuntimeError(f"ComfyUI execution error: {err_text}")
         finally:
             ws.close()
             log.info(f"[ComfyUI Client] >>> _track_progress WS 已关闭, prompt_id={prompt_id}")

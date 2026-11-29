@@ -12,6 +12,7 @@ Kalm 全局任务调度器 (TaskScheduler)
 """
 
 import asyncio
+import copy
 import threading
 import queue
 import time
@@ -21,6 +22,7 @@ import requests
 from typing import Dict, Any, Optional, Callable
 
 from src.logic.logger import log
+from src.core.exceptions import TransientExecutionError
 from src.core.service_controller import service_controller
 from src.core.task_manager import TaskManager
 from src.core.ws_manager import ws_manager
@@ -54,6 +56,8 @@ class TaskScheduler:
         self.idle_timeout = yaml_config_loader.get("scheduler.idle_timeout", DEFAULT_SERVICE_IDLE_TIMEOUT)
         self.startup_timeout = yaml_config_loader.get("scheduler.startup_timeout", 300)
         self.download_idle_timeout = yaml_config_loader.get("scheduler.download_idle_timeout", 10)
+        self.asset_upload_timeout = yaml_config_loader.get("scheduler.asset_upload_timeout", 30)
+        self.task_cooldown_seconds = float(yaml_config_loader.get("scheduler.task_cooldown_seconds", 2.0) or 0.0)
 
         tasks_config = yaml_config_loader.get("tasks", {})
         if not tasks_config:
@@ -106,6 +110,9 @@ class TaskScheduler:
         # 资产就绪等待事件池 (task_id -> threading.Event)
         self._asset_events: Dict[str, threading.Event] = {}
         self._asset_events_lock = threading.Lock()
+
+        # 按服务记录连续瞬态 CUDA/VBAR 异常次数，用于触发自恢复重启
+        self._consecutive_transient_failures: Dict[str, int] = {}
 
         # 初始化大模型底座提供商管理器
         from src.core.providers.llm.manager import llm_provider_manager
@@ -466,6 +473,7 @@ class TaskScheduler:
                         with self._asset_events_lock:
                             self._asset_events[task_id] = asset_event
 
+                        asset_timeout = yaml_config_loader.get("scheduler.asset_upload_timeout", self.asset_upload_timeout)
                         track_mode = task.get("track_mode", self.task_track_modes.get(task_type, "poll"))
                         ws_manager.emit_to_client(client_id, {
                             "type": "task_asset_required",
@@ -475,14 +483,13 @@ class TaskScheduler:
                             "track_mode": track_mode,
                             "required_assets": task_info.get("required_assets", initial_required_assets) if task_info else initial_required_assets,
                             "upload_url": f"/interface/tasks/{task_id}/assets",
-                            "timeout": 30,
-                            "message": "轮到您的任务了！请在30秒内上传素材文件以开闸运行",
+                            "timeout": asset_timeout,
+                            "message": f"轮到您的任务了！请在{asset_timeout}秒内上传素材文件以开闸运行",
                         })
                         # 🌟 唯一时机 1A：任务出队进入素材吹哨，有且仅广播 1 次剩余排队顺位
                         self.broadcast_queue_positions()
 
                         # 等待客户端响应
-                        asset_timeout = yaml_config_loader.get("scheduler.asset_upload_timeout", 30)
                         uploaded = asset_event.wait(timeout=asset_timeout)
 
                         # 防误杀检查：若超时唤醒但处于正在上传中 (STATUS_ASSET_UPLOADING)，给予流式传输宽限期
@@ -605,9 +612,11 @@ class TaskScheduler:
                             service_controller.mark_has_outputs(required_service)
                             service_controller._wait_downloads(required_service, timeout=self.download_idle_timeout)
 
-                # 智能释放：同类型下一个任务跳过释放，不同类型或队列为空则释放
+                # 智能释放：同类型下一个任务跳过释放（保持模型常驻），上一任务失败、不同类型或队列为空则释放
                 if required_service:
-                    self._maybe_free_resources(required_service, task_type)
+                    current_failed = bool(task_info and task_info.get("status") == TaskManager.STATUS_FAILED)
+                    self._maybe_free_resources(required_service, task_type, task_failed=current_failed)
+                    self._wait_task_cooldown_if_needed()
 
             except Exception as e:
                 log.error(f"[Scheduler] Critical error in scheduler loop: {e}", exc_info=True)
@@ -749,12 +758,37 @@ class TaskScheduler:
                 return self.task_service_map.get(item.get("type"))
         return None
 
-    def _maybe_free_resources(self, service_name: str, current_task_type: str):
+    def _sleep_interruptible(self, seconds: float, task_id: Optional[str] = None) -> bool:
+        """可被服务停止或任务取消打断的分段休眠。正常睡满返回 True，被打断返回 False。"""
+        if seconds <= 0:
+            return True
+        deadline = time.monotonic() + seconds
+        while self.is_running:
+            if task_id and TaskManager.is_cancelled(task_id):
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return True
+            time.sleep(min(0.2, remaining))
+        return False
+
+    def _maybe_free_resources(
+        self,
+        service_name: str,
+        current_task_type: str,
+        task_failed: bool = False,
+    ):
         """
         根据队列中下一个任务类型决定是否释放当前服务资源。
-        下一个任务是同服务/同类型（如 llm 与 llm_streaming 均为大模型） → 跳过释放，模型常驻，避免重复加载。
-        下一个任务是不同类型或队列为空 → 释放资源。
+        - 上一任务失败 → 强制释放，避免残留异常状态影响后续任务。
+        - 下一个任务是同服务/同类型（如 llm 与 llm_streaming 均为大模型） → 跳过释放，模型常驻，避免重复加载。
+        - 下一个任务是不同类型或队列为空 → 释放资源。
         """
+        if task_failed:
+            log.info(f"[Scheduler] Previous task '{current_task_type}' failed, forcing resource free...")
+            self._free_service_resources(service_name)
+            return
+
         next_type = self._peek_next_task_type()
         is_same_type = (next_type == current_task_type) or (
             next_type in ("llm", "llm_streaming") and current_task_type in ("llm", "llm_streaming")
@@ -764,6 +798,15 @@ class TaskScheduler:
             return
         log.info(f"[Scheduler] Next task '{next_type}' != current '{current_task_type}', freeing resources...")
         self._free_service_resources(service_name)
+
+    def _wait_task_cooldown_if_needed(self):
+        """当队列中仍有后续用户任务时执行交接冷却缓冲，给前序任务留出后端/CUDA 清理时间（不卸载常驻模型）。"""
+        if self.task_cooldown_seconds > 0 and self._peek_next_user_task() is not None:
+            log.info(
+                f"[Scheduler] Cooling down {self.task_cooldown_seconds:.1f}s before next queued task "
+                f"for backend/CUDA context cleanup..."
+            )
+            self._sleep_interruptible(self.task_cooldown_seconds)
 
     @staticmethod
     def _get_gpu_memory() -> str:
@@ -811,27 +854,121 @@ class TaskScheduler:
         except Exception as e:
             log.warning(f"[Scheduler] Free failed (non-critical): {e}")
 
+    def _recover_from_transient_error(
+        self,
+        service_name: Optional[str],
+        task_id: str,
+        attempt: int,
+        max_retries: int,
+        recovery_cfg: Dict[str, Any],
+    ):
+        """
+        针对瞬态 CUDA/VBAR 异常执行退避清理或重启服务，以重置损坏的 CUDA 上下文。
+        """
+        backoff_seconds = float(recovery_cfg.get("backoff_seconds", 3.0) or 0.0)
+        restart_threshold = max(1, int(recovery_cfg.get("restart_after_consecutive_failures", 2)))
+        svc_key = service_name or "default"
+
+        consecutive = self._consecutive_transient_failures.get(svc_key, 0) + 1
+        self._consecutive_transient_failures[svc_key] = consecutive
+
+        process_dead = False
+        if service_name:
+            try:
+                process_dead = not bool(service_controller.status(service_name).get("running"))
+            except Exception:
+                process_dead = False
+
+        if service_name and (process_dead or consecutive >= restart_threshold):
+            log.warning(
+                f"[Scheduler] Transient failure on task {task_id} (consecutive={consecutive}, "
+                f"process_dead={process_dead}). Restarting '{service_name}' before retry {attempt + 1}/{max_retries}..."
+            )
+            TaskManager.update_task(
+                task_id,
+                TaskManager.STATUS_RUNNING,
+                {"message": f"检测到瞬态 CUDA/VRAM 异常，正在重启 {service_name} 并重试 ({attempt + 1}/{max_retries})..."},
+            )
+            restarted = service_controller.restart(service_name, timeout=self.startup_timeout)
+            if restarted:
+                self._consecutive_transient_failures[svc_key] = 0
+                return
+            log.warning(f"[Scheduler] Service '{service_name}' could not be restarted, falling back to /free + backoff.")
+
+        log.warning(
+            f"[Scheduler] Transient failure on task {task_id} (consecutive={consecutive}/{restart_threshold}). "
+            f"Freeing resources and backing off {backoff_seconds:.1f}s before retry {attempt + 1}/{max_retries}..."
+        )
+        TaskManager.update_task(
+            task_id,
+            TaskManager.STATUS_RUNNING,
+            {"message": f"检测到瞬态 CUDA/VRAM 异常，正在清理显存并退避重试 ({attempt + 1}/{max_retries})..."},
+        )
+        if service_name:
+            self._free_service_resources(service_name)
+        if not self._sleep_interruptible(backoff_seconds, task_id=task_id):
+            raise RuntimeError("任务已被用户手动停止")
+
     def _execute_task_logic(self, task_type: str, task_id: str, payload: Dict[str, Any],
                             output_queue=None, service_name=None, started_event=None):
         try:
             executor = self.task_executors.get(task_type)
-            if executor:
-                # 注入服务名到 payload，executor 不硬编码服务名
-                if service_name:
-                    payload["_service_name"] = service_name
-                log.info(f"[Scheduler] >>> 开始执行: {task_id} ({task_type}), executor={executor.__module__}.{executor.__name__}, service={service_name}")
-                if output_queue is not None:
-                    executor(task_id, output_queue, started_event, **payload)
-                else:
-                    executor(task_id, **payload)
-                log.info(f"[Scheduler] >>> 执行完成: {task_id} ({task_type})")
-            else:
+            if not executor:
                 log.error(f"[Scheduler] Unknown task type: '{task_type}'. No executor registered.")
                 TaskManager.update_task(task_id, TaskManager.STATUS_FAILED, {
                     "message": f"Unknown task type: {task_type}"
                 })
                 if output_queue:
                     output_queue.put(None)
+                return
+
+            if output_queue is not None:
+                if service_name:
+                    payload["_service_name"] = service_name
+                log.info(f"[Scheduler] >>> 开始执行: {task_id} ({task_type}), executor={executor.__module__}.{executor.__name__}, service={service_name}")
+                executor(task_id, output_queue, started_event, **payload)
+                log.info(f"[Scheduler] >>> 执行完成: {task_id} ({task_type})")
+                return
+
+            svc_config = service_controller.get_service_config(service_name) if service_name else {}
+            recovery_cfg = svc_config.get("recovery") if isinstance(svc_config, dict) and isinstance(svc_config.get("recovery"), dict) else {}
+            recovery_enabled = bool(recovery_cfg.get("enabled", True))
+            max_retries = max(0, int(recovery_cfg.get("max_retries", 2))) if recovery_enabled else 0
+
+            for attempt in range(max_retries + 1):
+                if TaskManager.is_cancelled(task_id):
+                    raise RuntimeError("任务已被用户手动停止")
+
+                attempt_payload = copy.deepcopy(payload)
+                if service_name:
+                    attempt_payload["_service_name"] = service_name
+                if attempt < max_retries and recovery_enabled:
+                    attempt_payload["_suppress_transient_failure"] = True
+
+                log.info(
+                    f"[Scheduler] >>> 开始执行: {task_id} ({task_type}), "
+                    f"executor={executor.__module__}.{executor.__name__}, service={service_name}"
+                    + (f", retry={attempt}/{max_retries}" if attempt > 0 else "")
+                )
+                try:
+                    executor(task_id, **attempt_payload)
+                    task_info = TaskManager.get_task(task_id)
+                    if attempt == 0 and service_name and task_info.get("status") != TaskManager.STATUS_FAILED:
+                        self._consecutive_transient_failures[service_name] = 0
+                    log.info(f"[Scheduler] >>> 执行完成: {task_id} ({task_type})")
+                    return
+                except TransientExecutionError as transient_err:
+                    if TaskManager.is_cancelled(task_id) or "任务已被用户手动停止" in str(transient_err):
+                        raise RuntimeError("任务已被用户手动停止") from transient_err
+                    if attempt >= max_retries:
+                        raise
+                    self._recover_from_transient_error(
+                        service_name=service_name,
+                        task_id=task_id,
+                        attempt=attempt,
+                        max_retries=max_retries,
+                        recovery_cfg=recovery_cfg,
+                    )
         except Exception as e:
             if "任务已被用户手动停止" in str(e):
                 log.info(f"[Scheduler] Task {task_id} was cancelled by user.")
@@ -840,6 +977,7 @@ class TaskScheduler:
                 log.error(f"[Scheduler] {error_msg}", exc_info=True)
             try:
                 TaskManager.update_task(task_id, TaskManager.STATUS_FAILED, {"message": str(e)})
+                ws_manager.send(task_id, {"type": "task_failed", "message": str(e)})
             except Exception as update_error:
                 log.error(f"[Scheduler] Failed to update task status for {task_id}: {update_error}")
             if output_queue:

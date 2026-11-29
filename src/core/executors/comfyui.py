@@ -6,6 +6,7 @@
 不做任何下载、URL 改写等业务操作。文件访问走通用 /file 端点。
 """
 
+from src.core.exceptions import TransientExecutionError
 from src.core.providers.image.manager import image_provider_manager
 from src.core.task_manager import TaskManager
 from src.core.ws_manager import ws_manager
@@ -23,6 +24,7 @@ def execute(task_id: str, **payload):
       - provider: str (可选) — 生成服务提供商，默认为 'comfyui'
     """
     payload["task_id"] = task_id
+    suppress_transient_failure = bool(payload.pop("_suppress_transient_failure", False))
     provider_type = payload.get("provider", "comfyui")
 
     try:
@@ -91,6 +93,15 @@ def execute(task_id: str, **payload):
         ws_manager.send(task_id, {"type": "task_complete", "status": "success",
             "message": "ComfyUI generation completed", "outputs": final_outputs})
 
+    except TransientExecutionError as e:
+        if suppress_transient_failure and not TaskManager.is_cancelled(task_id):
+            log.warning(f"[ComfyUI Executor] >>> task_id={task_id} 捕获瞬态 CUDA/VRAM 异常，交由调度器自恢复重试: {e}")
+            raise
+        if getattr(e, "error_data", None):
+            ws_manager.send(task_id, e.error_data)
+        log.error(f"[ComfyUI Executor] >>> task_id={task_id} 瞬态异常重试耗尽后仍失败: {e}", exc_info=True)
+        TaskManager.update_task(task_id, TaskManager.STATUS_FAILED, {"message": str(e)})
+        ws_manager.send(task_id, {"type": "task_failed", "message": str(e)})
     except Exception as e:
         if "任务已被用户手动停止" in str(e):
             log.info(f"[ComfyUI Executor] >>> task_id={task_id} 任务已被用户手动停止。")

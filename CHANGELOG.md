@@ -1,5 +1,29 @@
 # Changelog
 
+## [v1.7.2] - 2026-11-29
+
+### 🛡️ 连续任务交接冷却缓冲与瞬态 CUDA/VBAR 异常自恢复
+
+针对高负载连续批量任务切换时偶发的 CUDA/VBAR 瞬态错误（如 `CUDA API FAILED (600) / cuMemSetAccess: device not ready`、`Fault failed: 2`），在不破坏同类型任务模型常驻复用（`skipping free`）的前提下，增强调度器容错自恢复与任务交接稳定性：
+
+- **通用瞬态异常自恢复机制 (`src/core/exceptions.py`, `src/core/scheduler.py`, `src/core/executors/comfyui.py`, `src/core/providers/image/comfyui.py`)**:
+  - 新增通用异常 `TransientExecutionError`，由具体 Provider 按引擎级故障语义判定并抛出；
+  - `ComfyUIProvider` 结合 WS `execution_error`、意外断连及服务控制台近期日志联合判定 `Fault failed: 2` / `CUDA API FAILED (600)` / `cuMemSetAccess` / 进程异常离线等瞬态错误（普通校验或业务错误不误触发重试）；
+  - `TaskScheduler._execute_task_logic()` 对瞬态异常自动执行退避清理重试（首次触发 `/free` + 3 秒退避；若同任务二次失败、跨任务连续触发或后端进程已离线，自动重启服务实例重置 CUDA 上下文后再试，最多重试 2 次；用户手动取消时立即中止）；
+  - 重试期间不提前向前端推送 `execution_error` / `task_failed` 与置 `STATUS_FAILED`，仅在重试耗尽或手动取消时正式上报失败。
+- **同服务模型常驻保障与失败强清 (`src/core/scheduler.py`)**:
+  - 保留同类型连续成功任务 `skipping free`（避免 25GB+ 大模型反复卸载重载）；当上一任务失败时，强制跳过缓存限制执行 `/free`，避免异常状态污染后续任务。
+- **连续任务交接冷却与 JIT 上传超时配置化 (`config.yaml`, `src/core/scheduler.py`)**:
+  - `config.yaml` 的 `scheduler` 区块新增 `task_cooldown_seconds: 2.0`（建议 `1~3` 秒，设 `0` 关闭）：仅在本地服务任务结束且队列仍有后续任务时执行可中断分段冷却，给前序任务留出后端尾部 GC 与 CUDA 上下文清理时间（不卸载常驻模型，队列空时不等待）；
+  - 将原先隐含的 `scheduler.asset_upload_timeout: 30` 显式纳入 `config.yaml`，并修复 `task_asset_required` 通知报文中的 `timeout` 提示与实际等待超时一致。
+- **服务强制重启与日志环形缓冲 (`src/core/service_controller.py`)**:
+  - 新增 `ServiceController.stop(..., force=True)` 与 `restart()`，解决 `auto_start: true` 常驻服务在自恢复场景下无法强制重启的问题；
+  - 维护每服务最近控制台输出环形缓冲区（`get_recent_logs()`），辅助底层 C 扩展/CUDA 异常归因。
+- **自动化单元测试**:
+  - 新增 `test/20261129/test_comfyui_vram_recovery.py`（8/8 用例全部通过）。
+
+---
+
 ## [v1.7.1] - 2026-11-25
 
 ### 🚀 `/interface/system/stats` 分层低功耗扩展（磁盘、GPU 进阶遥测、CPU 主频/温度、实体网卡与环境标识）

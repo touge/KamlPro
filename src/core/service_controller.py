@@ -22,7 +22,7 @@ import sys
 import socket
 import re
 from pathlib import Path
-from collections import defaultdict
+from collections import defaultdict, deque
 from src.logic.logger import log
 from src.logic.yaml_config_loader import yaml_config_loader
 
@@ -110,6 +110,9 @@ class _ServiceController:
 
         # 待下载标记：{ 服务键名: True/False }，任务完成后置 True，客户端开始下载后置 False
         self._pending_outputs: dict = {}
+
+        # 最近日志环形缓冲区：{ 服务键名: deque(maxlen=100) }，用于检测底层 C 扩展/CUDA 异常
+        self._recent_logs: dict[str, deque] = {}
 
         # 线程锁（保护引用计数等共享状态，注意：不在锁内做阻塞等待，避免死锁）
         self._lock = threading.Lock()
@@ -277,6 +280,7 @@ class _ServiceController:
             line = proc.stdout.readline()
             if line:
                 clean_line = _strip_ansi(line).strip()
+                self._append_recent_log(key, clean_line)
                 log.info(f"[{key}] {clean_line}")
                 output_buffer += line
                 if keyword in line:
@@ -457,13 +461,13 @@ class _ServiceController:
             # ---- 真正启动子进程 ----
             self._launch_process(key, svc)
 
-    def stop(self, key):
+    def stop(self, key, force: bool = False):
         """
-        停止服务（引用计数 -1）。
-        - auto_start 服务：常驻不停止，直接返回。
+        停止服务（引用计数 -1；当 force=True 时强制停止并清理进程）。
+        - auto_start 服务：常规停止跳过，force=True 时允许强停（用于异常自恢复重启）。
         - 外部管理：只减少计数，不碰进程。
-        - Kalm 管理：计数 >1 时只减不关，归零时真正停止。
-        - 停止前等待客户端完成下载（_wait_downloads）。
+        - Kalm 管理：计数 >1 时只减不关，归零或 force=True 时真正停止。
+        - 停止前等待客户端完成下载（_wait_downloads，force=True 时跳过等待）。
         - 先执行 stop_command（优雅关闭），再终止进程树。
         - 最后轮询确认端口释放。
         """
@@ -479,40 +483,46 @@ class _ServiceController:
             svc = self.services[real_key]
             key = real_key
 
-            # ---- auto_start：常驻服务，永不停止 ----
-            if self.is_auto_start(key):
+            # ---- auto_start：常驻服务，仅在 force=True（如异常重启）时允许停止 ----
+            if self.is_auto_start(key) and not force:
                 log.info(f"Service '{key}' is auto-started, skipping stop (always running).")
                 return
 
             # ---- 外部管理：只维护引用计数 ----
-            if svc.get("manage_lifecycle") is False:
+            if not self.is_auto_start(key) and svc.get("manage_lifecycle") is False:
                 if self._service_users.get(key, 0) > 0:
                     self._service_users[key] -= 1
                 log.info(f"Service '{key}' is externally managed. Skipping stop. "
                          f"User count: {self._service_users[key]}.")
                 return
 
-            # ---- 防止负数计数 ----
-            if self._service_users[key] <= 0:
-                log.warning(f"Stop called for service '{key}' with zero or negative users. Ignoring.")
-                return
+            if force:
+                self._service_users[key] = 0
+                should_stop = True
+                port = svc.get("port")
+                stop_cmd = svc.get("stop_command")
+            else:
+                # ---- 防止负数计数 ----
+                if self._service_users[key] <= 0:
+                    log.warning(f"Stop called for service '{key}' with zero or negative users. Ignoring.")
+                    return
 
-            # ---- 引用计数 -1 ----
-            self._service_users[key] -= 1
-            log.info(f"Service '{key}' user count decremented to {self._service_users[key]}.")
+                # ---- 引用计数 -1 ----
+                self._service_users[key] -= 1
+                log.info(f"Service '{key}' user count decremented to {self._service_users[key]}.")
 
-            # 仍有其他任务在使用，不停止
-            if self._service_users[key] > 0:
-                log.info(f"Service '{key}' still in use by other tasks. Skipping stop.")
-                return
+                # 仍有其他任务在使用，不停止
+                if self._service_users[key] > 0:
+                    log.info(f"Service '{key}' still in use by other tasks. Skipping stop.")
+                    return
 
-            # 计数归零，执行停止
-            should_stop = True
-            port = svc.get("port")
-            stop_cmd = svc.get("stop_command")
+                # 计数归零，执行停止
+                should_stop = True
+                port = svc.get("port")
+                stop_cmd = svc.get("stop_command")
 
         # ---- 锁外等待下载完成，避免死锁 ----
-        if should_stop:
+        if should_stop and not force:
             self._wait_downloads(key)
 
         if should_stop:
@@ -573,15 +583,50 @@ class _ServiceController:
                     if key in self.processes:
                         del self.processes[key]
 
-            # ---- 等待端口释放 ----
+            # ---- 等待端口释放，force 模式下若超时则兜底强杀端口进程 ----
             timeout = 10
             start_time = time.time()
             while self._get_pid_by_port(port) and time.time() - start_time < timeout:
                 time.sleep(0.5)
+            if self._get_pid_by_port(port) and force:
+                log.warning(f"Port {port} still occupied after stop(force=True), killing leftover processes...")
+                self._kill_process_on_port(port, wait_release=True, timeout=5.0)
             if not self._get_pid_by_port(port):
                 log.success(f"Port {port} released.")
             else:
                 log.warning(f"Port {port} was not released within {timeout}s.")
+
+    def restart(self, service_name: str, timeout: int | None = None, interval: float = 0.5, settle_seconds: float = 1.5) -> bool:
+        """
+        强制重启托管服务（即使配置为 auto_start: true），用于重置异常 CUDA/VBAR 上下文。
+        返回 True 表示重启成功，False 表示服务不支持或未托管。
+        """
+        key = self._find_service_key(service_name)
+        if not key:
+            log.warning(f"Cannot restart unknown service '{service_name}'.")
+            return False
+        if not self.is_enabled(key):
+            log.warning(f"Cannot restart disabled service '{key}'.")
+            return False
+
+        svc = self.services[key]
+        is_managed = self.is_auto_start(key) or svc.get("manage_lifecycle", True)
+        if not is_managed:
+            log.warning(f"Service '{key}' is externally managed (manage_lifecycle=false), skipping restart.")
+            return False
+
+        log.warning(f"[ServiceController] Restarting service '{key}' to reset runtime/CUDA context...")
+        self.stop(key, force=True)
+        with self._lock:
+            if key in self._recent_logs:
+                self._recent_logs[key].clear()
+        if settle_seconds > 0:
+            time.sleep(settle_seconds)
+
+        effective_timeout = timeout if timeout is not None else int(svc.get("startup_timeout", 300))
+        self.safe_start(key, timeout=effective_timeout, interval=interval)
+        log.success(f"[ServiceController] Service '{key}' restarted and ready.")
+        return True
 
     # =========================================================================
     # 状态查询
@@ -791,6 +836,29 @@ class _ServiceController:
     # 日志流（后台线程持续输出子进程日志）
     # =========================================================================
 
+    def _append_recent_log(self, service_name: str, line: str):
+        """将子进程输出行写入固定长度环形缓冲区，供异常归因分析使用。"""
+        if not line:
+            return
+        key = self._find_service_key(service_name) or service_name
+        with self._lock:
+            buf = self._recent_logs.get(key)
+            if buf is None:
+                buf = deque(maxlen=100)
+                self._recent_logs[key] = buf
+            buf.append(line)
+
+    def get_recent_logs(self, service_name: str, limit: int = 50) -> list[str]:
+        """获取指定服务最近输出的若干条控制台日志。"""
+        key = self._find_service_key(service_name) or service_name
+        with self._lock:
+            buf = self._recent_logs.get(key)
+            if not buf:
+                return []
+            if limit <= 0:
+                return list(buf)
+            return list(buf)[-limit:]
+
     def attach_log_stream(self, service_name: str):
         """
         将子进程 stdout 接入 Kalm 日志系统。
@@ -814,6 +882,7 @@ class _ServiceController:
                 # 过滤第三方/无效客户端向非目标子服务（如向 TTS 发起 ComfyUI 的 /ws 握手）造成的 403 刷屏日志
                 if "WebSocket /ws" in clean_line or "connection rejected (403 Forbidden)" in clean_line or "connection closed" in clean_line:
                     continue
+                self._append_recent_log(service_name, clean_line)
                 log.info(f"[{service_name}] {clean_line}")
             log.info(f"Service '{service_name}' has exited.")
 
