@@ -1,5 +1,19 @@
 # Changelog
 
+## [v1.7.3] - 2026-12-10
+
+### 🎙️ IndexTTS 长文稿轮询防假死超时与显存联动取消
+
+解决 1 万字以上长文稿语音合成耗时超过 600 秒时，调度网关硬超时失败并导致后端 GPU Worker 继续空跑占卡的问题：
+
+- **进度感知卡死超时替代固定总耗时上限 (`src/core/providers/audio/index_tts.py`)**:
+  - 将写死的 `MAX_POLL_SECONDS = 600` 替换为 **`STALL_TIMEOUT_SECONDS = 300`**（无进展卡死超时）+ **`MAX_TOTAL_SECONDS = 7200`**（2 小时总安全上限）；
+  - 轮询 `/status/{svc_task_id}` 时监测 `(status, progress, current_chunk, total_chunks, message, queue_position)`，只要任务仍在推进（或处于前序排队 `pending` 中）即持续刷新活跃时间戳，仅在真正卡死无进展达 300 秒时才触发超时。
+- **超时联动取消远端任务 (`src/core/providers/audio/index_tts.py`)**:
+  - 新增 `_cancel_remote_task()`，在轮询超时抛出 `TimeoutError` 前主动调用 `POST {base_url}/cancel/{svc_task_id}` 终止远端 TTS GPU Worker，确保随后调度器调用 `/free` 时显存能够立即物理释放，不再因残留任务返回 `deferred: true`。
+
+---
+
 ## [v1.7.2] - 2026-11-29
 
 ### 🛡️ 连续任务交接冷却缓冲与瞬态 CUDA/VBAR 异常自恢复

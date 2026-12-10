@@ -16,7 +16,8 @@ from src.logic.logger import log
 from src.core.providers.audio.base import BaseAudioProvider, register_audio_provider
 
 POLL_INTERVAL = 2
-MAX_POLL_SECONDS = 600
+STALL_TIMEOUT_SECONDS = 300
+MAX_TOTAL_SECONDS = 7200
 
 
 @register_audio_provider("index_tts")
@@ -121,15 +122,36 @@ class IndexTTSProvider(BaseAudioProvider):
         # 2. 轮询状态直到成功或失败
         return self._poll_status(task_id, base_url, svc_task_id, headers, progress_callback)
 
+    @staticmethod
+    def _cancel_remote_task(base_url: str, svc_task_id: str, headers: dict) -> None:
+        """超时或异常退出时尽力取消远端 TTS 任务，避免孤儿 Worker 持续占用显存。"""
+        try:
+            requests.post(
+                f"{base_url}/cancel/{svc_task_id}",
+                headers=headers,
+                timeout=(3, 5),
+            )
+            log.info(f"[IndexTTS Provider] Cancelled remote task {svc_task_id} after polling timeout.")
+        except requests.RequestException as e:
+            log.warning(f"[IndexTTS Provider] Failed to cancel remote task {svc_task_id}: {e}")
+
     def _poll_status(self, task_id: str, base_url: str, svc_task_id: str, headers: dict, progress_callback: callable) -> dict:
         from src.core.task_manager import TaskManager
-        elapsed = 0
-        while elapsed < MAX_POLL_SECONDS:
+        start_time = time.monotonic()
+        last_progress_time = start_time
+        last_signature = None
+        last_svc_status = None
+
+        while True:
             if TaskManager.is_cancelled(task_id):
                 log.info(f"[IndexTTS Provider] Task {task_id} was cancelled during polling. Aborting.")
                 raise RuntimeError("任务已被用户手动停止")
             time.sleep(POLL_INTERVAL)
-            elapsed += POLL_INTERVAL
+
+            now = time.monotonic()
+            if now - start_time >= MAX_TOTAL_SECONDS:
+                self._cancel_remote_task(base_url, svc_task_id, headers)
+                raise TimeoutError(f"Polling total timeout after {MAX_TOTAL_SECONDS}s")
 
             try:
                 sr = requests.get(
@@ -137,10 +159,26 @@ class IndexTTSProvider(BaseAudioProvider):
                     headers=headers, timeout=(5, 10),
                 )
                 if sr.status_code != 200:
+                    if now - last_progress_time >= STALL_TIMEOUT_SECONDS:
+                        self._cancel_remote_task(base_url, svc_task_id, headers)
+                        raise TimeoutError(f"Polling stalled for {STALL_TIMEOUT_SECONDS}s (HTTP {sr.status_code})")
                     continue
 
                 status_data = sr.json()
                 svc_status = status_data.get("status")
+                last_svc_status = svc_status
+                data_obj = status_data.get("data") if isinstance(status_data.get("data"), dict) else {}
+                signature = (
+                    svc_status,
+                    status_data.get("progress"),
+                    data_obj.get("current_chunk"),
+                    data_obj.get("total_chunks"),
+                    status_data.get("message"),
+                    data_obj.get("queue_position"),
+                )
+                if signature != last_signature:
+                    last_signature = signature
+                    last_progress_time = now
 
                 # 执行进度回调
                 progress_callback(status_data)
@@ -153,7 +191,13 @@ class IndexTTSProvider(BaseAudioProvider):
                     log.info(f"[IndexTTS Provider] Task {task_id} completed successfully.")
                     return status_data
 
+                # 仅在已进入处理中（非排队等待前序任务）时判定无进展卡死
+                if svc_status != "pending" and (now - last_progress_time >= STALL_TIMEOUT_SECONDS):
+                    self._cancel_remote_task(base_url, svc_task_id, headers)
+                    raise TimeoutError(f"Polling stalled with no progress for {STALL_TIMEOUT_SECONDS}s")
+
             except requests.RequestException as e:
                 log.warning(f"[IndexTTS Provider] Task {task_id}: poll error: {e}")
-
-        raise TimeoutError(f"Polling timeout after {MAX_POLL_SECONDS}s")
+                if last_svc_status != "pending" and (time.monotonic() - last_progress_time >= STALL_TIMEOUT_SECONDS):
+                    self._cancel_remote_task(base_url, svc_task_id, headers)
+                    raise TimeoutError(f"Polling stalled for {STALL_TIMEOUT_SECONDS}s after request errors: {e}")
